@@ -98,20 +98,27 @@ def load_coin_pt_model():
         return None
 
 
-def _open_rgb(image_bytes: bytes) -> Image.Image:
+def _open_rgb(image_bytes: bytes, draft_size: tuple[int, int] | None = None) -> Image.Image:
     with Image.open(io.BytesIO(image_bytes)) as im:
+        if draft_size is not None:
+            im.draft("RGB", draft_size)
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
 def preprocess_image(model, image_bytes: bytes) -> np.ndarray:
     """Resize proporsional + padding hitam 224x224 dan normalisasi sesuai kebutuhan model Keras."""
-    img = _open_rgb(image_bytes)
+    # Match the training notebook's JPEG decode hint before proportional resize.
+    img = _open_rgb(image_bytes, draft_size=(IMG_SIZE[0] * 2, IMG_SIZE[1] * 2))
     resized = ImageOps.contain(img, IMG_SIZE, method=Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", IMG_SIZE, (0, 0, 0))
     canvas.paste(resized, ((IMG_SIZE[0] - resized.width) // 2, (IMG_SIZE[1] - resized.height) // 2))
 
+    # The current training model calls its in-model Rescaling layer
+    # "mobilenet_preprocess", so checking the layer name for "rescale" misses it.
+    # Pass raw [0, 255] pixels when the model contains a Keras Rescaling layer;
+    # otherwise apply MobileNetV2's [-1, 1] preprocessing here.
     has_internal_rescaling = hasattr(model, "layers") and any(
-        "rescale" in layer.name.lower() for layer in model.layers
+        isinstance(layer, tf.keras.layers.Rescaling) for layer in model.layers
     )
     arr = np.array(canvas, dtype=np.float32)
     if not has_internal_rescaling:
