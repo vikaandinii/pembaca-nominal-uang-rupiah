@@ -304,18 +304,39 @@
   // Inisialisasi Model In-Browser TensorFlow.js
   // -------------------------------------------------------------------------
   async function initTfjsModel() {
+    if (typeof tf === "undefined") {
+      setTimeout(initTfjsModel, 400);
+      return;
+    }
     try {
-      const resp = await fetch(`${API_BASE_URL}/health`, { method: "GET" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      app.modelReady = Boolean(data.model_loaded);
-      app.coinModelReady = Boolean(data.coin_model_loaded);
-      app.backendName = "FastAPI Server";
-      if (el.chipText) el.chipText.textContent = "AI Server Ready (Kertas & Koin)";
-      if (el.diagModel) el.diagModel.textContent = "MobileNetV2 (Server API)";
+      if (el.chipText) el.chipText.textContent = "Loading AI Models...";
+      await tf.ready();
+      try {
+        await tf.setBackend("webgl");
+        app.backendName = "WebGL (GPU)";
+      } catch (eGpu) {
+        await tf.setBackend("cpu");
+        app.backendName = "CPU";
+      }
+      const modelLocations = ["./model_tfjs/model.json", "model_tfjs/model.json"];
+      let loaded = null;
+      for (const loc of modelLocations) {
+        try {
+          loaded = await tf.loadLayersModel(loc, { requestInit: { cache: "no-store" } });
+          if (loaded) break;
+        } catch (err) {
+          console.warn(`[MLOps] Gagal memuat ${loc}:`, err);
+        }
+      }
+      if (!loaded) throw new Error("Tidak dapat memuat model_tfjs/model.json");
+      app.tfModel = loaded;
+      app.modelReady = true;
+      tf.tidy(() => { app.tfModel.predict(tf.zeros([1, 224, 224, 3])); });
+      if (el.chipText) el.chipText.textContent = `AI Ready (${app.backendName})`;
+      if (el.diagModel) el.diagModel.textContent = "MobileNetV2 TFJS (Client-Side)";
     } catch (err) {
-      console.warn("[API] Gagal menghubungi /health:", err);
-      if (el.chipText) el.chipText.textContent = "Server API Tidak Terjangkau";
+      console.error("[MLOps] Error model kertas:", err);
+      if (el.chipText) el.chipText.textContent = "Gagal Memuat Model Kertas";
     }
   }
       console.warn("Library TensorFlow.js belum siap, menunggu script load...");
@@ -929,8 +950,30 @@
   // Inisialisasi Model Koin In-Browser TensorFlow.js (MobileNetV2 5-Class)
   // -------------------------------------------------------------------------
   async function initCoinModel() {
-    // Model koin dimuat di FastAPI server; status sudah dicek oleh initTfjsModel() (/health)
-    return;
+    if (typeof tf === "undefined") {
+      setTimeout(initCoinModel, 400);
+      return;
+    }
+    try {
+      await tf.ready();
+      const coinLocations = ["./model_coin_tfjs/model.json", "model_coin_tfjs/model.json"];
+      let loaded = null;
+      for (const loc of coinLocations) {
+        try {
+          loaded = await tf.loadLayersModel(loc, { requestInit: { cache: "no-store" } });
+          if (loaded) break;
+        } catch (err) {
+          console.warn(`[MLOps] Gagal memuat koin ${loc}:`, err);
+        }
+      }
+      if (!loaded) throw new Error("Tidak dapat memuat model_coin_tfjs/model.json");
+      app.tfCoinModel = loaded;
+      app.coinModelReady = true;
+      tf.tidy(() => { app.tfCoinModel.predict(tf.zeros([1, 224, 224, 3])); });
+      console.log("[MLOps] MobileNetV2 Koin TFJS siap!");
+    } catch (err) {
+      console.warn("[MLOps] Error model koin:", err);
+    }
   }
       setTimeout(initCoinModel, 400);
       return;
@@ -1147,73 +1190,70 @@
       // mengevaluasi apakah objek adalah uang kertas atau uang logam dalam satu loop.
       // =========================================================================
       try {
-        if (_scanInFlight) {
-          await sleep(100);
-          continue;
+        const [banknoteData, coinData] = await Promise.all([
+          app.modelReady ? predictBanknoteFrame(el.video) : Promise.resolve(null),
+          app.coinModelReady ? predictCoinFrame(el.video) : Promise.resolve(null)
+        ]);
+
+        const bTop = banknoteData?.chosen?.top;
+        const bMargin = banknoteData?.chosen?.margin || 0;
+        const bScore = bTop ? (bTop.prob + 0.45 * bMargin) : 0;
+
+        const cTop = coinData?.top;
+        const cMargin = coinData?.margin || 0;
+        const cScore = cTop ? (cTop.prob + 0.45 * cMargin) : 0;
+
+        let chosen = null;
+        if (cTop && cTop.prob >= 0.60 && cScore > bScore) {
+          chosen = { tipe: "koin", label: cTop.code, nominal: cTop.nominal, confidence: cTop.prob };
+        } else if (bTop && bTop.prob >= 0.60 && bScore >= cScore) {
+          chosen = { tipe: "kertas", label: bTop.code, nominal: bTop.nominal, confidence: bTop.prob };
         }
-        const blob = await captureViewfinderBlob(el.video);
-        if (!blob) {
-          await sleep(300);
-          continue;
-        }
 
-        _scanInFlight = true;
-        const formData = new FormData();
-        formData.append("file", blob, "frame.jpg");
-
-        const resp = await fetch(`${API_BASE_URL}/api/scan`, {
-          method: "POST",
-          body: formData
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-
-        updateViewfinderShapeByType(data.tipe);
-
-        if (data.status === "ok" && data.valid && data.nominal) {
-          if (_lastServerTipe && _lastServerTipe !== data.tipe) {
+        if (chosen) {
+          updateViewfinderShapeByType(chosen.tipe);
+          if (_lastServerTipe && _lastServerTipe !== chosen.tipe) {
             app.slidingWindow = [];
           }
-          _lastServerTipe = data.tipe;
+          _lastServerTipe = chosen.tipe;
 
           app.slidingWindow.push({
-            type: data.tipe,
-            label: data.label,
-            nominal: data.nominal,
-            confidence: data.confidence,
+            type: chosen.tipe,
+            label: chosen.label,
+            nominal: chosen.nominal,
+            confidence: chosen.confidence,
             timestamp: Date.now()
           });
           if (app.slidingWindow.length > 4) app.slidingWindow.shift();
 
           const matches = app.slidingWindow.filter(
-            (item) => item.type === data.tipe && item.label === data.label
+            (item) => item.type === chosen.tipe && item.label === chosen.label
           );
 
           if (matches.length >= 3) {
-            const isCoin = data.tipe === "koin";
+            const isCoin = chosen.tipe === "koin";
             const clsList = isCoin ? COIN_CLASSES : BANKNOTE_CLASSES;
-            const matchedCls = clsList.find((c) => c.nominal === data.nominal) || {
-              badge: String(data.nominal),
-              valClass: isCoin ? `val-coin-${data.nominal}` : `val-${data.nominal}`,
-              name: data.pesan
+            const matchedCls = clsList.find((c) => c.nominal === chosen.nominal) || {
+              badge: String(chosen.nominal),
+              valClass: isCoin ? `val-coin-${chosen.nominal}` : `val-${chosen.nominal}`
             };
             if (el.banknoteThumb && el.thumbNumber) {
               el.banknoteThumb.className = `banknote-thumbnail ${matchedCls.valClass}`;
               el.thumbNumber.textContent = matchedCls.badge;
             }
-            if (el.pillTitle) el.pillTitle.textContent = formatRupiah(data.nominal);
-            if (el.pillSub) el.pillSub.textContent = `${isCoin ? "Uang Koin" : "Uang Kertas"} • ${(data.confidence * 100).toFixed(0)}%`;
-            if (el.statusText) el.statusText.textContent = data.pesan;
+            if (el.pillTitle) el.pillTitle.textContent = formatRupiah(chosen.nominal);
+            if (el.pillSub) el.pillSub.textContent = `${isCoin ? "Uang Koin" : "Uang Kertas"} • ${(chosen.confidence * 100).toFixed(0)}%`;
+            if (el.statusText) el.statusText.textContent = `Terdeteksi ${chosen.tipe} Rp ${chosen.nominal}`;
 
-            if (app.lastSpokenNominal !== `${data.tipe}_${data.nominal}`) {
-              app.lastSpokenNominal = `${data.tipe}_${data.nominal}`;
-              speakText(nominalToSpeech(data.nominal, isCoin));
+            if (app.lastSpokenNominal !== `${chosen.tipe}_${chosen.nominal}`) {
+              app.lastSpokenNominal = `${chosen.tipe}_${chosen.nominal}`;
+              speakText(nominalToSpeech(chosen.nominal, isCoin));
             }
           }
         } else {
           app.slidingWindow = [];
           if (el.pillTitle) el.pillTitle.textContent = "Belum Yakin";
-          if (el.pillSub) el.pillSub.textContent = data.pesan || "Dekatkan dan arahkan ke area terang";
+          if (el.pillSub) el.pillSub.textContent = "Dekatkan dan arahkan ke area terang";
           if (el.statusText) el.statusText.textContent = "Belum yakin";
           if (app.lastSpokenNominal !== "belum_yakin") {
             app.lastSpokenNominal = "belum_yakin";
@@ -1221,17 +1261,9 @@
           }
         }
       } catch (err) {
-        console.warn("[API] Scan error:", err);
-        if (el.pillTitle) el.pillTitle.textContent = "Koneksi Terputus";
-        if (el.pillSub) el.pillSub.textContent = "Koneksi ke server terputus";
-        if (app.lastSpokenNominal !== "koneksi_terputus") {
-          app.lastSpokenNominal = "koneksi_terputus";
-          speakText("Koneksi ke server terputus");
-        }
-      } finally {
-        _scanInFlight = false;
+        console.warn("[TFJS] Inference error:", err);
       }
-      await sleep(300);
+      await sleep(250);
       continue;
 
         const [banknoteData, coinData] = await Promise.all([
