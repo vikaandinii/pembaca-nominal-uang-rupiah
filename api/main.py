@@ -4,12 +4,13 @@ from typing import List
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import predictor
+from api import gate, predictor
 from api.schemas import (
     BatchPredictionItem,
     BatchPredictionResponse,
     HealthResponse,
     PredictionResponse,
+    ScanResponse,
 )
 
 ALLOWED_IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp")
@@ -121,3 +122,112 @@ async def predict_coin(file: UploadFile = File(...)):
 async def predict_coin_batch(files: List[UploadFile] = File(...)):
     model = _get_model("coin_pt_model", "Model koin PyTorch (best_mobilenetv2.pt) belum siap.")
     return await _predict_batch(files, predictor.predict_coin_pt, model)
+
+
+def _format_scan_response(tipe: str, res: dict) -> ScanResponse:
+    conf = float(res.get("confidence", 0.0))
+    valid = conf >= predictor.CONFIDENCE_THRESHOLD
+    nom_str = str(res.get("nominal", "0"))
+    nom_int = int(nom_str) if nom_str.isdigit() else None
+    if not valid:
+        return ScanResponse(
+            status="belum_yakin",
+            tipe=tipe,
+            label=None,
+            nominal=None,
+            confidence=round(conf, 4),
+            valid=False,
+            probabilitas_semua_kelas=res.get("all_probabilities", {}),
+            pesan="Belum yakin, dekatkan dan arahkan ke area terang.",
+        )
+    return ScanResponse(
+        status="ok",
+        tipe=tipe,
+        label=res.get("label"),
+        nominal=nom_int,
+        confidence=round(conf, 4),
+        valid=True,
+        probabilitas_semua_kelas=res.get("all_probabilities", {}),
+        pesan=f"Terdeteksi {tipe} Rp {nom_int:,}".replace(",", "."),
+    )
+
+
+async def _read_valid_image(file: UploadFile) -> bytes:
+    if file.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Format file ga didukung ({file.filename}): {file.content_type}",
+        )
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail=f"File kosong: {file.filename}")
+    return image_bytes
+
+
+@app.post("/api/kertas", response_model=ScanResponse, tags=["Scan Terpadu"])
+async def api_kertas(file: UploadFile = File(...)):
+    model = _get_model("model", "Model uang kertas belum siap.")
+    image_bytes = await _read_valid_image(file)
+    res = predictor.predict(model, image_bytes)
+    return _format_scan_response("kertas", res)
+
+
+@app.post("/api/koin", response_model=ScanResponse, tags=["Scan Terpadu"])
+async def api_koin(file: UploadFile = File(...)):
+    model = _get_model("coin_pt_model", "Model koin belum siap.")
+    image_bytes = await _read_valid_image(file)
+    res = predictor.predict_coin_pt(model, image_bytes)
+    return _format_scan_response("koin", res)
+
+
+@app.post("/api/scan", response_model=ScanResponse, tags=["Scan Terpadu"])
+async def api_scan(file: UploadFile = File(...)):
+    image_bytes = await _read_valid_image(file)
+    obj_type, _ = gate.classify_object_type(image_bytes)
+
+    if obj_type == "kosong":
+        return ScanResponse(
+            status="belum_yakin",
+            tipe="kosong",
+            confidence=0.0,
+            valid=False,
+            probabilitas_semua_kelas={},
+            pesan="Objek tidak terdeteksi, arahkan kamera ke uang.",
+        )
+
+    if obj_type == "kertas":
+        model = _get_model("model", "Model uang kertas belum siap.")
+        return _format_scan_response("kertas", predictor.predict(model, image_bytes))
+
+    if obj_type == "koin":
+        model = _get_model("coin_pt_model", "Model koin belum siap.")
+        return _format_scan_response("koin", predictor.predict_coin_pt(model, image_bytes))
+
+    # Gate ragu: jalankan kedua model dan terima hanya jika salah satu unggul jelas
+    kertas_model = _get_model("model", "Model uang kertas belum siap.")
+    koin_model = _get_model("coin_pt_model", "Model koin belum siap.")
+    res_kertas = predictor.predict(kertas_model, image_bytes)
+    res_koin = predictor.predict_coin_pt(koin_model, image_bytes)
+
+    c_kertas = float(res_kertas.get("confidence", 0.0))
+    c_koin = float(res_koin.get("confidence", 0.0))
+    thresh = predictor.CONFIDENCE_THRESHOLD
+
+    if c_kertas >= thresh and c_koin < thresh and (c_kertas - c_koin) >= 0.15:
+        return _format_scan_response("kertas", res_kertas)
+    if c_koin >= thresh and c_kertas < thresh and (c_koin - c_kertas) >= 0.15:
+        return _format_scan_response("koin", res_koin)
+
+    return ScanResponse(
+        status="belum_yakin",
+        tipe="ragu",
+        confidence=round(max(c_kertas, c_koin), 4),
+        valid=False,
+        probabilitas_semua_kelas={
+            "kertas_top": res_kertas.get("label"),
+            "kertas_conf": round(c_kertas, 4),
+            "koin_top": res_koin.get("label"),
+            "koin_conf": round(c_koin, 4),
+        },
+        pesan="Belum yakin, dekatkan dan arahkan ke area terang.",
+    )

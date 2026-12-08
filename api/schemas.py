@@ -29,3 +29,14 @@ class HealthResponse(BaseModel):
     model_name: str
     classes: list
     threshold: float
+
+
+class ScanResponse(BaseModel):
+    status: str
+    tipe: str
+    label: Optional[str] = None
+    nominal: Optional[int] = None
+    confidence: float = 0.0
+    valid: bool = False
+    probabilitas_semua_kelas: dict = {}
+    pesan: str = ""
